@@ -18,6 +18,7 @@ recorded in spec §3. Nothing here is live-confirmed: these tests prove what the
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -228,3 +229,130 @@ class TestSerialiserPurity:
         schema = DataSourceSchema(properties={"Derived From": relation(data_source_id="ds-1")})
 
         assert schema.properties["Derived From"].to_api_format()["relation"]["data_source_id"] == "ds-1"
+
+
+# ---------------------------------------------------------------------------
+# T-08 / T-08b / T-09 / AC-4 — a read schema round-trips to a write-legal payload
+# ---------------------------------------------------------------------------
+
+
+#: A data-source `properties` response CONSTRUCTED FROM DOCUMENTED SHAPES, not recorded from
+#: a live workspace — no recorded live response exists anywhere in this repo (CONTEXT Q2), and
+#: saying "live-shaped" would overstate it. Every response-only key the reference names is
+#: present here precisely so the round-trip has something to drop.
+DOC_SHAPED_RESPONSE: dict[str, Any] = {
+    "Derived From": {
+        "id": "ab%3Dc",
+        "name": "Derived From",
+        "type": "relation",
+        "relation": {
+            "database_id": "db-1",
+            "data_source_id": "ds-1",
+            "limit": 25,
+            "type": "dual_property",
+            "dual_property": {"synced_property_name": "Derivatives", "synced_property_id": "xy%7C"},
+        },
+    },
+    "Doubled": {
+        "id": "dbl",
+        "name": "Doubled",
+        "type": "formula",
+        "formula": {"expression": 'prop("Hours") * 2'},
+    },
+    "Total Hours": {
+        "id": "tot",
+        "name": "Total Hours",
+        "type": "rollup",
+        "rollup": {
+            "relation_property_name": "Derived From",
+            "relation_property_id": "ab%3Dc",
+            "rollup_property_name": "Hours",
+            "rollup_property_id": "hh",
+            "function": "sum",
+        },
+    },
+}
+
+
+class TestReadWriteRoundTrip:
+    """The asymmetry: `from_api_response` parks a retrieved config in `options` verbatim, so
+    the write path has to drop what the response carries and a request must not."""
+
+    def _round_trip(self) -> dict[str, dict[str, Any]]:
+        schema = DataSourceSchema.from_api_response(DOC_SHAPED_RESPONSE)
+        return {name: prop.to_api_format() for name, prop in schema.properties.items()}
+
+    def test_read_schema_round_trips_to_a_write_legal_payload(self):
+        payloads = self._round_trip()
+
+        # Exact dicts: `database_id`, `limit` and the `synced_property_*` pair are PROVABLY
+        # absent, not merely unasserted.
+        assert payloads["Derived From"] == {
+            "relation": {"data_source_id": "ds-1", "type": "dual_property", "dual_property": {}}
+        }
+        assert payloads["Doubled"] == {"formula": {"expression": 'prop("Hours") * 2'}}
+        assert payloads["Total Hours"] == {
+            "rollup": {
+                "relation_property_name": "Derived From",
+                "relation_property_id": "ab%3Dc",
+                "rollup_property_name": "Hours",
+                "rollup_property_id": "hh",
+                "function": "sum",
+            }
+        }
+
+    @pytest.mark.parametrize("dropped", ["database_id", "limit", "synced_property_name", "synced_property_id"])
+    def test_no_response_only_key_survives_the_round_trip(self, dropped):
+        """Named one per case, so a failure says WHICH key leaked rather than just 'not equal'."""
+        relation_payload = self._round_trip()["Derived From"]["relation"]
+
+        assert dropped not in relation_payload
+        assert dropped not in relation_payload.get("dual_property", {})
+
+    def test_the_round_trip_preserves_the_relation_target_and_kind(self):
+        relation_payload = self._round_trip()["Derived From"]["relation"]
+
+        assert relation_payload["data_source_id"] == "ds-1"
+        assert relation_payload["type"] == "dual_property"
+        assert "dual_property" in relation_payload
+
+    def test_normalisation_is_idempotent(self):
+        schema = DataSourceSchema.from_api_response(DOC_SHAPED_RESPONSE)
+        once = {name: prop.to_api_format() for name, prop in schema.properties.items()}
+        twice = {name: prop.to_api_format() for name, prop in schema.properties.items()}
+
+        assert once == twice
+        # And feeding a normalised relation back in is a fixed point.
+        again = PropertyDefinition(name="Derived From", type=PropertyType.RELATION, options=once["Derived From"]["relation"]).to_api_format()
+        assert again == once["Derived From"]
+
+    def test_normalisation_does_not_mutate_caller_options(self):
+        """The select/status path hands the caller's own dict object back, so an in-place
+        normaliser would corrupt data the caller still holds."""
+        schema = DataSourceSchema.from_api_response(DOC_SHAPED_RESPONSE)
+        before = {name: deepcopy(prop.options) for name, prop in schema.properties.items()}
+
+        for prop in schema.properties.values():
+            prop.to_api_format()
+
+        after = {name: prop.options for name, prop in schema.properties.items()}
+        assert after == before
+        # The parsed config is still the response's own, response-only keys and all.
+        assert after["Derived From"]["database_id"] == "db-1"
+        assert after["Derived From"]["limit"] == 25
+
+    def test_database_id_only_config_is_refused(self):
+        """D-C3: a response carrying only the response-only id is refused, not relabelled."""
+        response = {
+            "Derived From": {
+                "type": "relation",
+                "relation": {"database_id": "db-1", "type": "single_property", "single_property": {}},
+            }
+        }
+        schema = DataSourceSchema.from_api_response(response)
+
+        with pytest.raises(ValidationError) as exc_info:
+            schema.properties["Derived From"].to_api_format()
+
+        assert exc_info.value.field == "Derived From"
+        assert "database_id" in str(exc_info.value)
