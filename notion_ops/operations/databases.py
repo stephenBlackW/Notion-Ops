@@ -191,6 +191,20 @@ class DatabaseOperations:
         if not update_data and not properties:
             return self.get(database_id)
 
+        # EVERY local refusal fires before any request leaves. Serialising inside the
+        # `data_sources.update` call below put `to_api_format()` AFTER the metadata PATCH
+        # had already committed, so a serializer ValidationError left the database renamed
+        # and told the caller nothing had happened (H-1). Spec §4 classifies these failures
+        # as permanent, local and PRE-FLIGHT, and §9 names "a refusal that has already
+        # half-written" as the failure mode to avoid: D-C7's resolve-first discipline was
+        # built against it and this is the second refusal it has to cover. Built here, the
+        # refusal costs zero requests — not one read, not one write.
+        schema_payload: dict[str, Any] | None = None
+        if properties:
+            schema_payload = {
+                name: prop_def.to_api_format() for name, prop_def in properties.items()
+            }
+
         try:
             # A schema has no unique destination on a database any more (D-C7): resolve
             # the one data source, or refuse. The resolution reads FIRST, so an ambiguous
@@ -208,13 +222,11 @@ class DatabaseOperations:
                     )
                 )
 
-            if properties and data_source_id is not None:
+            if schema_payload is not None and data_source_id is not None:
                 schema_response = sync_dict(
                     self._client.api.data_sources.update(
                         data_source_id=data_source_id,
-                        properties={
-                            name: prop_def.to_api_format() for name, prop_def in properties.items()
-                        },
+                        properties=schema_payload,
                     )
                 )
                 # The data-source reply IS the post-write schema; the surrounding database
@@ -451,6 +463,20 @@ class AsyncDatabaseOperations:
         if not update_data and not properties:
             return await self.get(database_id)
 
+        # EVERY local refusal fires before any request leaves. Serialising inside the
+        # `data_sources.update` call below put `to_api_format()` AFTER the metadata PATCH
+        # had already committed, so a serializer ValidationError left the database renamed
+        # and told the caller nothing had happened (H-1). Spec §4 classifies these failures
+        # as permanent, local and PRE-FLIGHT, and §9 names "a refusal that has already
+        # half-written" as the failure mode to avoid: D-C7's resolve-first discipline was
+        # built against it and this is the second refusal it has to cover. Built here, the
+        # refusal costs zero requests — not one read, not one write.
+        schema_payload: dict[str, Any] | None = None
+        if properties:
+            schema_payload = {
+                name: prop_def.to_api_format() for name, prop_def in properties.items()
+            }
+
         try:
             database_response: dict[str, Any] | None = None
             data_source_id: str | None = None
@@ -463,12 +489,10 @@ class AsyncDatabaseOperations:
                     **update_data,
                 )
 
-            if properties and data_source_id is not None:
+            if schema_payload is not None and data_source_id is not None:
                 schema_response = await self._client.api.data_sources.update(
                     data_source_id=data_source_id,
-                    properties={
-                        name: prop_def.to_api_format() for name, prop_def in properties.items()
-                    },
+                    properties=schema_payload,
                 )
                 database_response = {
                     **(database_response or {}),

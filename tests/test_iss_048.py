@@ -503,6 +503,47 @@ class TestDatabaseUpdateResolvesItsDataSource:
 
         assert f"/v1/data_sources/{DS_ID}" not in [r.path for r in captured]
 
+    async def test_database_update_sends_metadata_to_the_database_and_schema_to_the_data_source_async(self):
+        """H-2: AC-11 claims sync AND async, and every other async test of this path passes
+        `properties` alone — so `update_data` is empty, there is no metadata PATCH, and the
+        "no PATCH" assertions hold vacuously. They assert silence where there was nothing to
+        silence. This is the async twin of the sync ordering test above, and it is the only
+        async test that can see a reordering of the resolve against the metadata write."""
+        with wire_async(_responder_for(_database_body())) as (client, captured):
+            await client.databases.update(DB_ID, title="Renamed", properties=self._priority())
+
+        assert [(r.method, r.path) for r in captured] == [
+            ("GET", f"/v1/databases/{DB_ID}"),
+            ("PATCH", f"/v1/databases/{DB_ID}"),
+            ("PATCH", f"/v1/data_sources/{DS_ID}"),
+        ]
+        assert captured[1].body == {"title": [{"type": "text", "text": {"content": "Renamed"}}]}
+        assert "properties" not in (captured[1].body or {})
+
+    async def test_database_update_refuses_a_database_with_no_data_source_async(self):
+        with wire_async(_responder_for(_database_body(data_sources=[]))) as (client, captured):
+            with pytest.raises(ValidationError) as exc_info:
+                await client.databases.update(DB_ID, properties=self._priority())
+
+        assert "0 data sources" in str(exc_info.value)
+        assert not any(r.method == "PATCH" for r in captured)
+
+    async def test_database_update_never_picks_the_first_data_source_async(self):
+        ambiguous = _database_body(data_sources=[{"id": DS_ID, "name": "Tasks"}, {"id": "e7" * 16, "name": "Archive"}])
+
+        with wire_async(_responder_for(ambiguous)) as (client, captured):
+            with pytest.raises(ValidationError):
+                await client.databases.update(DB_ID, properties=self._priority())
+
+        assert f"/v1/data_sources/{DS_ID}" not in [r.path for r in captured]
+
+    async def test_metadata_only_update_does_not_read_the_database_first_async(self):
+        with wire_async(_responder_for(_database_body())) as (client, captured):
+            await client.databases.update(DB_ID, title="Renamed")
+
+        request = only(captured)
+        assert (request.method, request.path) == ("PATCH", f"/v1/databases/{DB_ID}")
+
     def test_metadata_only_update_does_not_read_the_database_first(self):
         """No `properties`, no resolution: a title-only update costs exactly what it used to."""
         with wire_sync(_responder_for(_database_body())) as (client, captured):
@@ -784,3 +825,86 @@ class TestToApiFormatCallSitesArePinned:
     def test_the_probe_sees_a_module_level_call(self):
         """A call outside any function has an empty qualified name and is still reported."""
         assert _to_api_format_sites("prop_def.to_api_format()\n", "notion_ops/loose.py") == [("notion_ops/loose.py", "")]
+
+
+# ---------------------------------------------------------------------------
+# H-1 — a local refusal must never fire after a request has mutated anything
+# ---------------------------------------------------------------------------
+
+
+class TestALocalRefusalIsPreFlight:
+    """The defect class H-1 belongs to, bound at the transport boundary.
+
+    `DatabaseOperations.update` is three requests where it used to be one, and the serializer
+    used to be evaluated *inside the third*. So a `ValidationError` on an unserialisable
+    property fired after the metadata PATCH had committed: the database was renamed and the
+    caller received an exception the spec classifies as "permanent, local and **pre-flight**"
+    (§4), from which they would reasonably conclude nothing had happened.
+
+    Spec §9 names this exact failure mode — "a refusal that has already half-written" — and
+    D-C7's resolve-first discipline was built against it. It was applied to the ambiguity
+    refusal and not to the serializer refusal eight lines away. Nothing in the suite could
+    see the difference, because the only ordering test drove the refusal D-C7 *does* cover.
+    Mira named the gap in her own harness: a mutation that sinks the serializer call back
+    below the metadata write "would have come back MISS with an empty cascade".
+
+    This class is that probe. It fails if the payload construction sinks below either write.
+    """
+
+    def _unserialisable(self) -> dict[str, PropertyDefinition]:
+        """A RELATION with no target: a structural refusal, decided locally, no I/O needed."""
+        return {"Derived From": PropertyDefinition(name="Derived From", type=PropertyType.RELATION, options={})}
+
+    def test_a_serializer_refusal_on_a_title_and_properties_call_writes_nothing(self):
+        with wire_sync(_responder_for(_database_body())) as (client, captured):
+            with pytest.raises(ValidationError) as exc_info:
+                client.databases.update(DB_ID, title="Renamed", properties=self._unserialisable())
+
+        assert exc_info.value.field == "Derived From"
+        # THE BINDING CLAIM: nothing that mutates state escaped. Sink the serialisation back
+        # below `if update_data:` and the renaming PATCH appears here.
+        assert [r for r in captured if r.method != "GET"] == [], f"a refusal half-applied: {captured!r}"
+        # Stronger, and what this implementation delivers: the payload is built before the
+        # resolve read too, so the refusal costs ZERO requests. If a later change moves it
+        # back below the read, this assertion is the one that says so — deliberately, so
+        # relaxing the guarantee takes an explicit edit rather than a silent drift.
+        assert captured == [], f"a pre-flight refusal issued a request: {captured!r}"
+
+    async def test_a_serializer_refusal_on_a_title_and_properties_call_writes_nothing_async(self):
+        with wire_async(_responder_for(_database_body())) as (client, captured):
+            with pytest.raises(ValidationError) as exc_info:
+                await client.databases.update(DB_ID, title="Renamed", properties=self._unserialisable())
+
+        assert exc_info.value.field == "Derived From"
+        assert [r for r in captured if r.method != "GET"] == [], f"a refusal half-applied: {captured!r}"
+        assert captured == [], f"a pre-flight refusal issued a request: {captured!r}"
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            pytest.param({"title": "Renamed"}, id="title"),
+            pytest.param({"description": "New description"}, id="description"),
+            pytest.param({"icon": "x"}, id="icon"),
+            pytest.param({"cover": "https://example.com/c.png"}, id="cover"),
+        ],
+    )
+    def test_no_metadata_field_can_commit_ahead_of_a_serializer_refusal(self, kwargs):
+        """Every field that composes a metadata PATCH, not just `title`."""
+        with wire_sync(_responder_for(_database_body())) as (client, captured):
+            with pytest.raises(ValidationError):
+                client.databases.update(DB_ID, properties=self._unserialisable(), **kwargs)
+
+        assert captured == [], f"{sorted(kwargs)} committed ahead of a local refusal: {captured!r}"
+
+    def test_the_probe_sees_a_write_that_precedes_the_refusal(self):
+        """Anti-vacuity: the assertions above would pass if the call never raised at all, or
+        if the harness captured nothing by construction. Both are checked here — the same
+        definition raises on its own, and the same harness captures a write when the call
+        succeeds."""
+        with pytest.raises(ValidationError):
+            self._unserialisable()["Derived From"].to_api_format()
+
+        with wire_sync(_responder_for(_database_body())) as (client, captured):
+            client.databases.update(DB_ID, title="Renamed")
+
+        assert [r.method for r in captured] == ["PATCH"], "the harness cannot see a write at all"
