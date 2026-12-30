@@ -6,6 +6,10 @@ from typing import Any
 
 from pydantic import BaseModel
 
+# Explicitly from notion_ops.exceptions: pydantic ships a ValidationError of the same name,
+# and the one this module raises is the library's own (a NotionOpsError carrying `field`).
+from notion_ops.exceptions import ValidationError
+
 
 class PropertyType(str, Enum):
     """Notion property types."""
@@ -195,25 +199,147 @@ class FilesProperty(PropertyValue):
         return {"files": self.value}
 
 
+#: The rollup functions Notion documents (property-object reference, read 2026-12-29).
+#:
+#: **A reference and a typing aid, NOT a gate (D-C6).** ``function`` is validated for
+#: presence and non-emptiness only; an unrecognised but well-formed name is passed through
+#: to Notion, which is the authority on which names are valid. A closed allowlist here would
+#: be the same defect class ISS-045 and ISS-048 are — a library belief about the API,
+#: narrower than the API — and this list has already been transcribed wrong once: a
+#: truncated extract cut off mid-word and omitted ``show_original``, which as a gate would
+#: have refused a valid rollup with no escape short of hand-building the payload.
+ROLLUP_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "count", "count_values", "empty", "not_empty",
+        "unique", "show_unique", "percent_empty", "percent_not_empty",
+        "sum", "average", "median", "min",
+        "max", "range", "earliest_date", "latest_date",
+        "date_range", "checked", "unchecked", "percent_checked",
+        "percent_unchecked", "count_per_group", "percent_per_group", "show_original",
+    }
+)
+
+#: Relation kinds the API documents. Like ROLLUP_FUNCTIONS this is NOT a gate: an
+#: unrecognised kind is emitted as given, with its matching key, rather than refused.
+_RELATION_KINDS = ("single_property", "dual_property")
+
+#: Types whose ``options`` the API takes verbatim (an ``{"options": [...]}`` envelope).
+_PASS_THROUGH_TYPES = (PropertyType.SELECT, PropertyType.MULTI_SELECT, PropertyType.STATUS)
+
+#: Keys a read response carries that a write must not send back (spec §3). Normalisation
+#: drops these by an explicit list, never by a blanket "keys I recognise" allowlist, so the
+#: drop set is enumerated and visible rather than a wildcard filter.
+_RELATION_RESPONSE_ONLY = ("database_id", "limit")
+
+#: Rollup addressing: each pair takes a name OR an id in a request, and a response carries
+#: both. Every spelling present is emitted as given — the docs do not say whether a request
+#: carrying both is accepted, and choosing for the caller would silently drop their data.
+_ROLLUP_RELATION_KEYS = ("relation_property_name", "relation_property_id")
+_ROLLUP_TARGET_KEYS = ("rollup_property_name", "rollup_property_id")
+
+
+def _non_empty_str(value: Any) -> bool:
+    """A structurally usable string: present, of the right type, and not empty."""
+    return isinstance(value, str) and bool(value)
+
+
 class PropertyDefinition(BaseModel):
     """Defines a property in a database/data source schema."""
 
     name: str
     type: PropertyType
-    options: dict[str, Any] | None = None  # For select/multi-select/status
+    options: dict[str, Any] | None = None  # The property config, whatever its type takes
 
     def to_api_format(self) -> dict[str, Any]:
-        """Convert to Notion API format for schema definition."""
-        result: dict[str, Any] = {self.type.value: {}}
+        """Convert to Notion API format for a schema definition.
 
-        if self.options and self.type in (
-            PropertyType.SELECT,
-            PropertyType.MULTI_SELECT,
-            PropertyType.STATUS,
-        ):
-            result[self.type.value] = self.options
+        The dispatch is total over :class:`PropertyType`: relation, formula and rollup
+        build their documented config, select/multi-select/status pass ``options`` through,
+        and every remaining type emits ``{type: {}}``.
 
-        return result
+        Raises:
+            ValidationError: the options for this type cannot be serialised into a payload
+                the Notion API will accept (``field`` is this property's name). The fault is
+                always **structural** — a required key absent, empty, or of the wrong type.
+                A well-formed value the library does not recognise is never refused: that
+                judgement is Notion's (D-C6).
+        """
+        if self.type is PropertyType.RELATION:
+            return {"relation": self._relation_config()}
+
+        if self.type is PropertyType.FORMULA:
+            return {"formula": self._formula_config()}
+
+        if self.type is PropertyType.ROLLUP:
+            return {"rollup": self._rollup_config()}
+
+        if self.options and self.type in _PASS_THROUGH_TYPES:
+            return {self.type.value: self.options}
+
+        return {self.type.value: {}}
+
+    # -- per-type configs ---------------------------------------------------
+    #
+    # Each builds a NEW dict. None of them mutates `self.options`: the pass-through above
+    # hands the caller's own dict object back, so an in-place normaliser would corrupt the
+    # caller's data (spec §4 idempotency).
+
+    def _relation_config(self) -> dict[str, Any]:
+        options = self.options or {}
+        data_source_id = options.get("data_source_id")
+
+        if not _non_empty_str(data_source_id):
+            if options.get("database_id"):
+                # D-C3: `database_id` is response-only and names a DIFFERENT object.
+                # Relabelling it would turn a loud 400 into a relation pointed somewhere
+                # the caller never asked for — strictly worse than the defect being fixed.
+                raise self._refusal(
+                    "carries only the response-only `database_id`; a relation request needs "
+                    "`data_source_id`, which names a different object and cannot be inferred from it"
+                )
+            raise self._refusal("needs a non-empty string `data_source_id` naming the relation's target")
+
+        kind = options.get("type", _RELATION_KINDS[0]) or _RELATION_KINDS[0]
+        if not _non_empty_str(kind):
+            raise self._refusal("has a `type` that is not a string; expected one of " + ", ".join(_RELATION_KINDS))
+
+        # The matching key carries `{}` on a request. On a read it carries
+        # `synced_property_name` / `synced_property_id`, which are response-only — emitting
+        # `{}` is both the create shape and the normalisation (AC-4).
+        return {"data_source_id": data_source_id, "type": kind, kind: {}}
+
+    def _formula_config(self) -> dict[str, Any]:
+        expression = (self.options or {}).get("expression")
+        if not _non_empty_str(expression):
+            raise self._refusal("needs a non-empty string `expression`")
+        return {"expression": expression}
+
+    def _rollup_config(self) -> dict[str, Any]:
+        options = self.options or {}
+        config: dict[str, Any] = {}
+
+        for keys, what in ((_ROLLUP_RELATION_KEYS, "relation"), (_ROLLUP_TARGET_KEYS, "target")):
+            present = {key: options[key] for key in keys if _non_empty_str(options.get(key))}
+            if not present:
+                raise self._refusal(f"needs a {what} addressing key: one of {', '.join(keys)}")
+            config.update(present)
+
+        function = options.get("function")
+        if not _non_empty_str(function):
+            # Presence and non-emptiness is the whole contract the docs state: `function`
+            # is required in a request. Membership in ROLLUP_FUNCTIONS is NOT checked.
+            raise self._refusal("needs a non-empty string `function`")
+        config["function"] = function
+
+        return config
+
+    def _refusal(self, problem: str) -> "ValidationError":
+        """A refusal naming the property and the offending key — never the whole config.
+
+        Spec §5: a caller's config may carry workspace ids they would not choose to put in
+        a log file, so the message names the key at fault, not `options` verbatim.
+        """
+        return ValidationError(f"property {self.name!r} of type {self.type.value}: {problem}", field=self.name)
 
 
 def parse_property_value(property_data: dict[str, Any]) -> Any:
