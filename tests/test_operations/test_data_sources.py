@@ -26,21 +26,21 @@ class TestDataSourceGet:
         expected = mock_database_response(
             database_id="ds-get-001", title="My Data Source"
         )
-        ops.setup_mock("databases.retrieve", return_value=expected)
+        ops.setup_mock("data_sources.retrieve", return_value=expected)
 
         ds = await maybe_await(ops.data_sources.get("ds-get-001"))
 
         assert isinstance(ds, DataSource)
         assert ds.id == "ds-get-001"
         assert ds.title == "My Data Source"
-        ops.get_mock("databases.retrieve").assert_called_once_with(
-            database_id="dsget001"
+        ops.get_mock("data_sources.retrieve").assert_called_once_with(
+            data_source_id="dsget001"
         )
 
     @pytest.mark.asyncio
     async def test_get_data_source_not_found(self, ops, make_api_error):
         ops.setup_mock(
-            "databases.retrieve",
+            "data_sources.retrieve",
             side_effect=make_api_error(
                 404, APIErrorCode.ObjectNotFound, "Could not find data source."
             ),
@@ -56,7 +56,7 @@ class TestDataSourceGet:
     async def test_get_data_source_generic_error(self, ops):
         """Generic exceptions propagate directly (not wrapped in NotionOpsError)."""
         ops.setup_mock(
-            "databases.retrieve", side_effect=Exception("Unexpected error")
+            "data_sources.retrieve", side_effect=Exception("Unexpected error")
         )
 
         with pytest.raises(Exception, match="Unexpected error"):
@@ -224,7 +224,7 @@ class TestDataSourceUpdateSchema:
     @pytest.mark.asyncio
     async def test_update_schema(self, ops, mock_database_response):
         updated = mock_database_response(database_id="ds-schema-001")
-        ops.setup_mock("databases.update", return_value=updated)
+        ops.setup_mock("data_sources.update", return_value=updated)
 
         prop_def = PropertyDefinition(
             name="Priority",
@@ -244,14 +244,14 @@ class TestDataSourceUpdateSchema:
         )
 
         assert isinstance(ds, DataSource)
-        ops.get_mock("databases.update").assert_called_once()
-        call_kwargs = ops.get_mock("databases.update").call_args.kwargs
+        ops.get_mock("data_sources.update").assert_called_once()
+        call_kwargs = ops.get_mock("data_sources.update").call_args.kwargs
         assert "Priority" in call_kwargs["properties"]
 
     @pytest.mark.asyncio
     async def test_update_schema_not_found(self, ops, make_api_error):
         ops.setup_mock(
-            "databases.update",
+            "data_sources.update",
             side_effect=make_api_error(
                 404, APIErrorCode.ObjectNotFound, "object_not_found"
             ),
@@ -345,15 +345,15 @@ class TestDataSourceDeleteProperty:
     @pytest.mark.asyncio
     async def test_delete_property(self, ops, mock_database_response):
         updated = mock_database_response(database_id="ds-delprop-001")
-        ops.setup_mock("databases.update", return_value=updated)
+        ops.setup_mock("data_sources.update", return_value=updated)
 
         ds = await maybe_await(
             ops.data_sources.delete_property("ds-delprop-001", "ObsoleteColumn")
         )
 
         assert isinstance(ds, DataSource)
-        ops.get_mock("databases.update").assert_called_once_with(
-            database_id="dsdelprop001",
+        ops.get_mock("data_sources.update").assert_called_once_with(
+            data_source_id="dsdelprop001",
             properties={"ObsoleteColumn": None},
         )
 

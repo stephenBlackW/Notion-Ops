@@ -28,7 +28,9 @@ class DataSourceOperations:
         """
         Retrieve a data source by ID.
 
-        Note: In the current API, data sources and databases share the same ID.
+        Under ``Notion-Version: 2025-09-03`` the schema lives on the data source, and
+        only ``GET /v1/data_sources/{id}`` answers with ``properties``; the database
+        retrieve this used to call does not carry a schema at all (ISS-048).
 
         Args:
             data_source_id: The data source ID
@@ -39,8 +41,7 @@ class DataSourceOperations:
         data_source_id = extract_notion_id(data_source_id)
 
         try:
-            # Use database retrieve endpoint (data source ID == database ID in most cases)
-            response = self._client.api.databases.retrieve(database_id=data_source_id)
+            response = self._client.api.data_sources.retrieve(data_source_id=data_source_id)
             response = sync_dict(response)
             return DataSource.from_api_response(response)
         except APIResponseError as e:
@@ -194,8 +195,11 @@ class DataSourceOperations:
         }
 
         try:
-            response = self._client.api.databases.update(
-                database_id=data_source_id,
+            # `properties` is NOT in DatabasesEndpoint.update's body allowlist, so the
+            # schema was silently dropped and the PATCH went out empty (ISS-048). It is
+            # the data-source endpoint that owns a schema write.
+            response = self._client.api.data_sources.update(
+                data_source_id=data_source_id,
                 **update_data,
             )
             response = sync_dict(response)
@@ -220,8 +224,8 @@ class DataSourceOperations:
         data_source_id = extract_notion_id(data_source_id)
 
         try:
-            response = self._client.api.databases.update(
-                database_id=data_source_id,
+            response = self._client.api.data_sources.update(
+                data_source_id=data_source_id,
                 properties={property_name: None},
             )
             response = sync_dict(response)
@@ -267,7 +271,7 @@ class AsyncDataSourceOperations:
         """
         Retrieve a data source by ID (async).
 
-        Note: In the current API, data sources and databases share the same ID.
+        See the sync twin: the schema is only on the data-source endpoint (ISS-048).
 
         Args:
             data_source_id: The data source ID
@@ -278,8 +282,8 @@ class AsyncDataSourceOperations:
         data_source_id = extract_notion_id(data_source_id)
 
         try:
-            response = await self._client.api.databases.retrieve(
-                database_id=data_source_id
+            response = await self._client.api.data_sources.retrieve(
+                data_source_id=data_source_id
             )
             return DataSource.from_api_response(response)
         except APIResponseError as e:
@@ -399,8 +403,8 @@ class AsyncDataSourceOperations:
         }
 
         try:
-            response = await self._client.api.databases.update(
-                database_id=data_source_id,
+            response = await self._client.api.data_sources.update(
+                data_source_id=data_source_id,
                 **update_data,
             )
             return DataSource.from_api_response(response)
@@ -424,8 +428,8 @@ class AsyncDataSourceOperations:
         data_source_id = extract_notion_id(data_source_id)
 
         try:
-            response = await self._client.api.databases.update(
-                database_id=data_source_id,
+            response = await self._client.api.data_sources.update(
+                data_source_id=data_source_id,
                 properties={property_name: None},
             )
             return DataSource.from_api_response(response)
