@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from notion_client import APIResponseError
 
-from notion_ops.exceptions import map_api_error
+from notion_ops.exceptions import ValidationError, map_api_error
 from notion_ops.models.database import Database, DataSource, DataSourceSchema
 from notion_ops.models.properties import PropertyDefinition
 from notion_ops.utils.ids import extract_notion_id
@@ -13,6 +13,16 @@ from notion_ops.utils.responses import sync_dict
 
 if TYPE_CHECKING:
     from notion_ops.client import AsyncNotionOps, NotionOps
+
+
+def _ambiguous_data_source(database_id: str, candidates: list[str]) -> ValidationError:
+    """The refusal both `update` twins raise when a schema has no unique destination."""
+    return ValidationError(
+        f"database {database_id} has {len(candidates)} data sources, so a schema write "
+        f"has no unique destination: {candidates}. Address one directly with "
+        f"data_sources.update_schema(<data source id>, properties=...).",
+        field="properties",
+    )
 
 
 class DatabaseOperations:
@@ -80,10 +90,14 @@ class DatabaseOperations:
             properties["Name"] = {"title": {}}
 
         # Build request
+        # `properties` is not in DatabasesEndpoint.create's body allowlist — a top-level
+        # schema was dropped on the floor. Under 2025-09-03 a database is created WITH its
+        # first data source, and that data source's schema travels under
+        # `initial_data_source` (ISS-048).
         create_data: dict[str, Any] = {
             "parent": parent,
             "title": [{"type": "text", "text": {"content": title}}],
-            "properties": properties,
+            "initial_data_source": {"properties": properties},
             "is_inline": is_inline,
         }
 
@@ -165,11 +179,6 @@ class DatabaseOperations:
         if description is not None:
             update_data["description"] = [{"type": "text", "text": {"content": description}}]
 
-        if properties:
-            update_data["properties"] = {
-                name: prop_def.to_api_format() for name, prop_def in properties.items()
-            }
-
         if icon is not None:
             if isinstance(icon, str):
                 update_data["icon"] = {"type": "emoji", "emoji": icon}
@@ -179,20 +188,61 @@ class DatabaseOperations:
         if cover is not None:
             update_data["cover"] = {"type": "external", "external": {"url": cover}}
 
-        if not update_data:
+        if not update_data and not properties:
             return self.get(database_id)
 
         try:
-            response = self._client.api.databases.update(
-                database_id=database_id,
-                **update_data,
-            )
-            response = sync_dict(response)
-            return Database.from_api_response(response)
+            # A schema has no unique destination on a database any more (D-C7): resolve
+            # the one data source, or refuse. The resolution reads FIRST, so an ambiguous
+            # database is refused before anything at all has been written.
+            database_response: dict[str, Any] | None = None
+            data_source_id: str | None = None
+            if properties:
+                database_response, data_source_id = self._resolve_single_data_source(database_id)
+
+            if update_data:
+                database_response = sync_dict(
+                    self._client.api.databases.update(
+                        database_id=database_id,
+                        **update_data,
+                    )
+                )
+
+            if properties and data_source_id is not None:
+                schema_response = sync_dict(
+                    self._client.api.data_sources.update(
+                        data_source_id=data_source_id,
+                        properties={
+                            name: prop_def.to_api_format() for name, prop_def in properties.items()
+                        },
+                    )
+                )
+                # The data-source reply IS the post-write schema; the surrounding database
+                # metadata comes from the request that last touched it.
+                database_response = {
+                    **(database_response or {}),
+                    "properties": schema_response.get("properties", {}),
+                }
+
+            return Database.from_api_response(database_response or {})
         except APIResponseError as e:
             raise map_api_error(
                 e, resource_type="Database", resource_id=database_id
             ) from e
+
+    def _resolve_single_data_source(self, database_id: str) -> tuple[dict[str, Any], str]:
+        """The database's one data source, or a refusal (D-C7).
+
+        Returns the database response alongside the id so the caller does not pay for a
+        second read. Raises :class:`ValidationError` on zero or several candidates and
+        issues no write: picking the first would be a silent write to a data source the
+        caller never named, which is the defect class ISS-048 belongs to.
+        """
+        response = sync_dict(self._client.api.databases.retrieve(database_id=database_id))
+        candidates = [ref.id for ref in Database.from_api_response(response).data_sources]
+        if len(candidates) != 1:
+            raise _ambiguous_data_source(database_id, candidates)
+        return response, candidates[0]
 
     @retry_on_transient
     def list_data_sources(self, database_id: str) -> list[DataSource]:
@@ -302,10 +352,14 @@ class AsyncDatabaseOperations:
         else:
             properties["Name"] = {"title": {}}
 
+        # `properties` is not in DatabasesEndpoint.create's body allowlist — a top-level
+        # schema was dropped on the floor. Under 2025-09-03 a database is created WITH its
+        # first data source, and that data source's schema travels under
+        # `initial_data_source` (ISS-048).
         create_data: dict[str, Any] = {
             "parent": parent,
             "title": [{"type": "text", "text": {"content": title}}],
-            "properties": properties,
+            "initial_data_source": {"properties": properties},
             "is_inline": is_inline,
         }
 
@@ -385,11 +439,6 @@ class AsyncDatabaseOperations:
         if description is not None:
             update_data["description"] = [{"type": "text", "text": {"content": description}}]
 
-        if properties:
-            update_data["properties"] = {
-                name: prop_def.to_api_format() for name, prop_def in properties.items()
-            }
-
         if icon is not None:
             if isinstance(icon, str):
                 update_data["icon"] = {"type": "emoji", "emoji": icon}
@@ -399,19 +448,46 @@ class AsyncDatabaseOperations:
         if cover is not None:
             update_data["cover"] = {"type": "external", "external": {"url": cover}}
 
-        if not update_data:
+        if not update_data and not properties:
             return await self.get(database_id)
 
         try:
-            response = await self._client.api.databases.update(
-                database_id=database_id,
-                **update_data,
-            )
-            return Database.from_api_response(response)
+            database_response: dict[str, Any] | None = None
+            data_source_id: str | None = None
+            if properties:
+                database_response, data_source_id = await self._resolve_single_data_source(database_id)
+
+            if update_data:
+                database_response = await self._client.api.databases.update(
+                    database_id=database_id,
+                    **update_data,
+                )
+
+            if properties and data_source_id is not None:
+                schema_response = await self._client.api.data_sources.update(
+                    data_source_id=data_source_id,
+                    properties={
+                        name: prop_def.to_api_format() for name, prop_def in properties.items()
+                    },
+                )
+                database_response = {
+                    **(database_response or {}),
+                    "properties": schema_response.get("properties", {}),
+                }
+
+            return Database.from_api_response(database_response or {})
         except APIResponseError as e:
             raise map_api_error(
                 e, resource_type="Database", resource_id=database_id
             ) from e
+
+    async def _resolve_single_data_source(self, database_id: str) -> tuple[dict[str, Any], str]:
+        """The database's one data source, or a refusal (D-C7). See the sync twin."""
+        response = await self._client.api.databases.retrieve(database_id=database_id)
+        candidates = [ref.id for ref in Database.from_api_response(response).data_sources]
+        if len(candidates) != 1:
+            raise _ambiguous_data_source(database_id, candidates)
+        return response, candidates[0]
 
     @retry_on_transient_async
     async def list_data_sources(self, database_id: str) -> list[DataSource]:

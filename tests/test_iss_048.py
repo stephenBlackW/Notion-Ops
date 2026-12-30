@@ -32,6 +32,8 @@ import pytest
 from notion_client import AsyncClient, Client
 
 from notion_ops.client import AsyncNotionOps, NotionOps
+from notion_ops.exceptions import ValidationError
+from notion_ops.models.database import Database
 from notion_ops.models.properties import PropertyDefinition, PropertyType
 
 EXPECTED_NOTION_VERSION = "2025-09-03"
@@ -293,3 +295,214 @@ class TestDeletePropertyAtTheWire:
         assert request.method == "PATCH"
         assert request.path == f"/v1/data_sources/{DS_ID}"
         assert request.body == {"properties": {"ObsoleteColumn": None}}
+
+
+# ---------------------------------------------------------------------------
+# T-21 / T-22 / AC-12 — `Database` parses the documented `data_sources` shape
+# ---------------------------------------------------------------------------
+
+
+class TestDatabaseDataSourcesShape:
+    """`data_sources: list[str]` raised on the shape the 2025-09-03 API documents.
+
+    No test saw it because `tests/conftest.py::mock_database_response` omitted the field
+    entirely, so every test took the id-only fallback and the object shape was never
+    parsed — the same blindness as ISS-048, in a different place.
+    """
+
+    def test_database_parses_documented_data_sources_shape(self):
+        database = Database.from_api_response(_database_body(data_sources=[{"id": DS_ID, "name": "Tasks"}]))
+
+        assert [ref.id for ref in database.data_sources] == [DS_ID]
+        assert [ref.name for ref in database.data_sources] == ["Tasks"]
+
+    def test_database_parses_several_data_sources(self):
+        body = _database_body(data_sources=[{"id": DS_ID, "name": "Tasks"}, {"id": "e7" * 16, "name": "Archive"}])
+        database = Database.from_api_response(body)
+
+        assert [ref.id for ref in database.data_sources] == [DS_ID, "e7" * 16]
+
+    def test_database_without_data_sources_falls_back_to_its_own_id(self):
+        """An older response shape, with no `data_sources` key at all, still parses."""
+        body = _database_body()
+        del body["data_sources"]
+
+        database = Database.from_api_response(body)
+
+        assert [ref.id for ref in database.data_sources] == [DB_ID]
+
+    def test_database_with_an_explicitly_empty_list_has_no_data_sources(self):
+        """`[]` is a statement, not a gap: the fallback answers an ABSENT key only.
+
+        Conflating the two would make a database the API says has no data source look
+        like one whose single data source is the database itself — which is precisely the
+        silent-wrong-write class ISS-048 belongs to, and it would make D-C7's zero case
+        unreachable.
+        """
+        database = Database.from_api_response(_database_body(data_sources=[]))
+
+        assert database.data_sources == []
+
+
+# ---------------------------------------------------------------------------
+# AC-8 (part) — `databases.create` carries its schema under `initial_data_source`
+# ---------------------------------------------------------------------------
+
+
+class TestDatabaseCreateAtTheWire:
+    """`properties` is absent from `DatabasesEndpoint.create`'s allowlist; the schema an
+    initial data source gets goes under `initial_data_source`."""
+
+    def _schema(self) -> dict[str, PropertyDefinition]:
+        return {
+            "Name": PropertyDefinition(name="Name", type=PropertyType.TITLE),
+            "Priority": PropertyDefinition(name="Priority", type=PropertyType.SELECT, options={"options": [{"name": "High", "color": "red"}]}),
+        }
+
+    def test_create_puts_the_schema_under_initial_data_source(self):
+        with wire_sync() as (client, captured):
+            client.databases.create(parent_id="page-parent-001", title="Projects", schema=self._schema())
+
+        request = only(captured)
+        assert request.method == "POST"
+        assert request.path == "/v1/databases"
+        assert request.headers["Notion-Version"] == EXPECTED_NOTION_VERSION
+        assert request.body == {
+            "parent": {"type": "page_id", "page_id": "page-parent-001"},
+            "title": [{"type": "text", "text": {"content": "Projects"}}],
+            "initial_data_source": {
+                "properties": {
+                    "Name": {"title": {}},
+                    "Priority": {"select": {"options": [{"name": "High", "color": "red"}]}},
+                }
+            },
+            "is_inline": False,
+        }
+
+    async def test_create_puts_the_schema_under_initial_data_source_async(self):
+        with wire_async() as (client, captured):
+            await client.databases.create(parent_id="page-parent-001", title="Projects", schema=self._schema())
+
+        request = only(captured)
+        assert request.path == "/v1/databases"
+        assert request.body is not None
+        assert request.body["initial_data_source"] == {
+            "properties": {
+                "Name": {"title": {}},
+                "Priority": {"select": {"options": [{"name": "High", "color": "red"}]}},
+            }
+        }
+        assert "properties" not in request.body, "a top-level `properties` is discarded by the SDK — this is ISS-048"
+
+    def test_create_without_a_schema_still_carries_the_title_default(self):
+        with wire_sync() as (client, captured):
+            client.databases.create(parent_id="page-parent-001", title="Projects")
+
+        request = only(captured)
+        assert request.body is not None
+        assert request.body["initial_data_source"] == {"properties": {"Name": {"title": {}}}}
+
+
+# ---------------------------------------------------------------------------
+# T-19 / T-20 / AC-11 — `databases.update(properties=…)` resolves or refuses (D-C7)
+# ---------------------------------------------------------------------------
+
+
+def _responder_for(database: dict[str, Any]) -> Callable[[httpx.Request], dict[str, Any]]:
+    """Answer data-source paths with a data source and database paths with *database*."""
+
+    def responder(request: httpx.Request) -> dict[str, Any]:
+        if request.url.path.startswith("/v1/data_sources"):
+            return _data_source_body()
+        return database
+
+    return responder
+
+
+class TestDatabaseUpdateResolvesItsDataSource:
+    """Under 2025-09-03 a database has N data sources, so a database id plus a `properties`
+    dict no longer names a unique destination. D-C7: resolve the one, refuse on ambiguity."""
+
+    def _priority(self) -> dict[str, PropertyDefinition]:
+        return {"Priority": PropertyDefinition(name="Priority", type=PropertyType.SELECT, options={"options": [{"name": "High", "color": "red"}]})}
+
+    def test_database_update_resolves_its_single_data_source(self):
+        with wire_sync(_responder_for(_database_body())) as (client, captured):
+            client.databases.update(DB_ID, properties=self._priority())
+
+        assert [(r.method, r.path) for r in captured] == [
+            ("GET", f"/v1/databases/{DB_ID}"),
+            ("PATCH", f"/v1/data_sources/{DS_ID}"),
+        ]
+        assert captured[-1].body == {"properties": {"Priority": {"select": {"options": [{"name": "High", "color": "red"}]}}}}
+
+    async def test_database_update_resolves_its_single_data_source_async(self):
+        with wire_async(_responder_for(_database_body())) as (client, captured):
+            await client.databases.update(DB_ID, properties=self._priority())
+
+        assert [(r.method, r.path) for r in captured] == [
+            ("GET", f"/v1/databases/{DB_ID}"),
+            ("PATCH", f"/v1/data_sources/{DS_ID}"),
+        ]
+        assert captured[-1].body == {"properties": {"Priority": {"select": {"options": [{"name": "High", "color": "red"}]}}}}
+
+    def test_database_update_sends_metadata_to_the_database_and_schema_to_the_data_source(self):
+        with wire_sync(_responder_for(_database_body())) as (client, captured):
+            client.databases.update(DB_ID, title="Renamed", properties=self._priority())
+
+        assert [(r.method, r.path) for r in captured] == [
+            ("GET", f"/v1/databases/{DB_ID}"),
+            ("PATCH", f"/v1/databases/{DB_ID}"),
+            ("PATCH", f"/v1/data_sources/{DS_ID}"),
+        ]
+        assert captured[1].body == {"title": [{"type": "text", "text": {"content": "Renamed"}}]}
+        assert "properties" not in (captured[1].body or {})
+
+    def test_database_update_refuses_an_ambiguous_database(self):
+        ambiguous = _database_body(data_sources=[{"id": DS_ID, "name": "Tasks"}, {"id": "e7" * 16, "name": "Archive"}])
+
+        with wire_sync(_responder_for(ambiguous)) as (client, captured):
+            with pytest.raises(ValidationError) as exc_info:
+                client.databases.update(DB_ID, properties=self._priority())
+
+        message = str(exc_info.value)
+        assert DB_ID in message
+        assert DS_ID in message and "e7" * 16 in message
+        # Refused BEFORE anything was written: the read happened, no write did.
+        assert [(r.method, r.path) for r in captured] == [("GET", f"/v1/databases/{DB_ID}")]
+        assert not any(r.method == "PATCH" for r in captured)
+
+    async def test_database_update_refuses_an_ambiguous_database_async(self):
+        ambiguous = _database_body(data_sources=[{"id": DS_ID, "name": "Tasks"}, {"id": "e7" * 16, "name": "Archive"}])
+
+        with wire_async(_responder_for(ambiguous)) as (client, captured):
+            with pytest.raises(ValidationError):
+                await client.databases.update(DB_ID, properties=self._priority())
+
+        assert not any(r.method == "PATCH" for r in captured)
+
+    def test_database_update_refuses_a_database_with_no_data_source(self):
+        with wire_sync(_responder_for(_database_body(data_sources=[]))) as (client, captured):
+            with pytest.raises(ValidationError) as exc_info:
+                client.databases.update(DB_ID, properties=self._priority())
+
+        assert "0 data sources" in str(exc_info.value)
+        assert not any(r.method == "PATCH" for r in captured)
+
+    def test_database_update_never_picks_the_first_data_source(self):
+        """The rejected alternative, asserted: picking one of several is a silent wrong write."""
+        ambiguous = _database_body(data_sources=[{"id": DS_ID, "name": "Tasks"}, {"id": "e7" * 16, "name": "Archive"}])
+
+        with wire_sync(_responder_for(ambiguous)) as (client, captured):
+            with pytest.raises(ValidationError):
+                client.databases.update(DB_ID, properties=self._priority())
+
+        assert f"/v1/data_sources/{DS_ID}" not in [r.path for r in captured]
+
+    def test_metadata_only_update_does_not_read_the_database_first(self):
+        """No `properties`, no resolution: a title-only update costs exactly what it used to."""
+        with wire_sync(_responder_for(_database_body())) as (client, captured):
+            client.databases.update(DB_ID, title="Renamed")
+
+        request = only(captured)
+        assert (request.method, request.path) == ("PATCH", f"/v1/databases/{DB_ID}")

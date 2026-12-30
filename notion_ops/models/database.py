@@ -31,13 +31,28 @@ class DataSourceSchema(BaseModel):
         return cls(properties=parsed_props)
 
 
+class DataSourceRef(BaseModel):
+    """A database's reference to one of its data sources.
+
+    The 2025-09-03 database response gives ``data_sources`` as an array of
+    ``{"id": …, "name": …}`` objects. The field used to be typed ``list[str]``, which
+    raised ``pydantic.ValidationError`` while *parsing a successful response* — nothing
+    saw it because the test fixture omitted the field entirely (ISS-048, D-C10).
+    A typed ref rather than a bare dict keeps the id reachable without string-keyed
+    indexing at every call site.
+    """
+
+    id: str
+    name: str | None = None
+
+
 class Database(BaseModel):
     """Represents a Notion database (container for data sources)."""
 
     id: str
     title: str
     description: str | None = None
-    data_sources: list[str] = Field(default_factory=list)
+    data_sources: list[DataSourceRef] = Field(default_factory=list)
     created_time: datetime
     last_edited_time: datetime
     parent: dict[str, Any] = Field(default_factory=dict)
@@ -63,11 +78,15 @@ class Database(BaseModel):
         desc_arr = data.get("description", [])
         description = "".join(d.get("plain_text", "") for d in desc_arr) if desc_arr else None
 
-        # Extract data source IDs (if present in new API)
-        data_sources = data.get("data_sources", [])
-        if not data_sources and data.get("id"):
-            # In older API, database ID is also the data source ID
-            data_sources = [data["id"]]
+        # Extract the data-source refs. The fallback answers an ABSENT key — an older
+        # response shape, where the database id is also the data source id. An explicitly
+        # empty list is a statement, not a gap: a database the API says has no data source
+        # must not look like one whose data source is the database itself, or D-C7's
+        # resolve-or-refuse would write a schema to an id Notion never offered.
+        raw_data_sources = data.get("data_sources")
+        if raw_data_sources is None and data.get("id"):
+            raw_data_sources = [{"id": data["id"]}]
+        data_sources = [DataSourceRef.model_validate(ref) for ref in (raw_data_sources or [])]
 
         # Parse schema properties when present (reuse the data-source parser).
         properties = DataSourceSchema.from_api_response(

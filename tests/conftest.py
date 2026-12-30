@@ -192,7 +192,14 @@ def mock_database_response():
         properties=None,
         icon=None,
         cover=None,
+        data_sources=None,
     ):
+        # AC-12: the 2025-09-03 database response carries `data_sources` as an array of
+        # `{"id", "name"}` objects. This fixture omitted the field entirely, so every test
+        # took `Database.from_api_response`'s id-only fallback and nothing ever parsed the
+        # documented shape — which is why `data_sources: list[str]` shipped raising on it.
+        if data_sources is None:
+            data_sources = [{"id": f"{database_id}-ds", "name": title}]
         if properties is None:
             properties = {
                 "Name": {
@@ -244,6 +251,7 @@ def mock_database_response():
             "title": title_arr,
             "description": desc_arr,
             "is_inline": is_inline,
+            "data_sources": data_sources,
             "properties": properties,
             "parent": {"type": parent_type, parent_type: parent_id},
             "url": f"https://www.notion.so/{database_id.replace('-', '')}",

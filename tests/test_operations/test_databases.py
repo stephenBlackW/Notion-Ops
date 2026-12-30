@@ -39,7 +39,11 @@ class TestDatabaseCreate:
             "page_id": "page-parent-001",
         }
         assert call_kwargs["title"][0]["text"]["content"] == "Projects"
-        assert "Name" in call_kwargs["properties"]
+        # AC-6: was `assert "Name" in call_kwargs["properties"]`. A membership assertion
+        # about a schema payload cannot tell a correct default from `{}`, and it could not
+        # see that the key it indexed was being discarded by the SDK one layer down.
+        assert call_kwargs["initial_data_source"] == {"properties": {"Name": {"title": {}}}}
+        assert "properties" not in call_kwargs
 
     @pytest.mark.asyncio
     async def test_create_database_with_icon(self, ops, mock_database_response):
