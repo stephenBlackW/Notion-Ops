@@ -356,3 +356,83 @@ class TestReadWriteRoundTrip:
 
         assert exc_info.value.field == "Derived From"
         assert "database_id" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# T-10 / T-11 / AC-5 — a payload assertion for every PropertyType, derived from the enum
+# ---------------------------------------------------------------------------
+
+
+_OPTION_ENVELOPE = {"options": [{"name": "High", "color": "red"}]}
+_RELATION_OPTIONS = {"data_source_id": "ds-1", "type": "single_property"}
+_FORMULA_OPTIONS = {"expression": 'prop("Hours") * 2'}
+_ROLLUP_OPTIONS = {"relation_property_name": "Derived From", "rollup_property_name": "Hours", "function": "sum"}
+
+#: PropertyType -> (options to construct with, the EXACT payload it must serialise to).
+#:
+#: Sixteen members carry no config and assert `{type: {}}`. Three pass `options` through.
+#: Three build the spec §3 shapes. Freezing `{type: {}}` for NUMBER (`format`) and UNIQUE_ID
+#: (`prefix`) ossifies a shape that is arguably also incomplete — deliberately: it makes the
+#: remaining gaps ASSERTED AND VISIBLE instead of latent, which is the property whose absence
+#: let both bound issues ship. They are named out of scope in spec §2.
+EXPECTED_PAYLOADS: dict[PropertyType, tuple[dict[str, Any] | None, dict[str, Any]]] = {
+    PropertyType.TITLE: (None, {"title": {}}),
+    PropertyType.RICH_TEXT: (None, {"rich_text": {}}),
+    PropertyType.NUMBER: ({"format": "dollar"}, {"number": {}}),
+    PropertyType.DATE: (None, {"date": {}}),
+    PropertyType.PEOPLE: (None, {"people": {}}),
+    PropertyType.FILES: (None, {"files": {}}),
+    PropertyType.CHECKBOX: (None, {"checkbox": {}}),
+    PropertyType.URL: (None, {"url": {}}),
+    PropertyType.EMAIL: (None, {"email": {}}),
+    PropertyType.PHONE_NUMBER: (None, {"phone_number": {}}),
+    PropertyType.CREATED_TIME: (None, {"created_time": {}}),
+    PropertyType.CREATED_BY: (None, {"created_by": {}}),
+    PropertyType.LAST_EDITED_TIME: (None, {"last_edited_time": {}}),
+    PropertyType.LAST_EDITED_BY: (None, {"last_edited_by": {}}),
+    PropertyType.UNIQUE_ID: ({"prefix": "TASK"}, {"unique_id": {}}),
+    PropertyType.VERIFICATION: (None, {"verification": {}}),
+    PropertyType.SELECT: (_OPTION_ENVELOPE, {"select": _OPTION_ENVELOPE}),
+    PropertyType.MULTI_SELECT: (_OPTION_ENVELOPE, {"multi_select": _OPTION_ENVELOPE}),
+    PropertyType.STATUS: (_OPTION_ENVELOPE, {"status": _OPTION_ENVELOPE}),
+    PropertyType.RELATION: (_RELATION_OPTIONS, {"relation": {"data_source_id": "ds-1", "type": "single_property", "single_property": {}}}),
+    PropertyType.FORMULA: (_FORMULA_OPTIONS, {"formula": _FORMULA_OPTIONS}),
+    PropertyType.ROLLUP: (_ROLLUP_OPTIONS, {"rollup": _ROLLUP_OPTIONS}),
+}
+
+
+#: Every member except the three whose config this cycle makes constructible, and which
+#: therefore refuse an empty config rather than emitting `{type: {}}`.
+_UNVALIDATED_TYPES = [t for t in PropertyType if t not in (PropertyType.RELATION, PropertyType.FORMULA, PropertyType.ROLLUP)]
+
+
+class TestEveryPropertyTypeHasAnAssertedPayload:
+    @pytest.mark.parametrize("property_type", list(PropertyType), ids=lambda t: t.value)
+    def test_every_property_type_has_an_asserted_payload(self, property_type):
+        options, expected = EXPECTED_PAYLOADS[property_type]
+        prop = PropertyDefinition(name=f"A {property_type.value}", type=property_type, options=options)
+
+        assert prop.to_api_format() == expected
+
+    def test_expected_payload_map_covers_the_enum(self):
+        """A 23rd enum member with no declared payload turns this RED rather than skipping it."""
+        assert set(EXPECTED_PAYLOADS) == set(PropertyType)
+        assert len(PropertyType) == 22
+
+    def test_the_sixteen_config_less_members_are_the_sixteen(self):
+        config_less = {t for t, (_, expected) in EXPECTED_PAYLOADS.items() if expected == {t.value: {}}}
+
+        assert len(config_less) == 16
+        assert config_less.isdisjoint({PropertyType.SELECT, PropertyType.MULTI_SELECT, PropertyType.STATUS})
+        assert config_less.isdisjoint({PropertyType.RELATION, PropertyType.FORMULA, PropertyType.ROLLUP})
+
+    @pytest.mark.parametrize("property_type", _UNVALIDATED_TYPES, ids=lambda t: t.value)
+    def test_an_unvalidated_type_still_serialises_with_no_options_at_all(self, property_type):
+        """The three config-carrying types validate; no other type may start raising.
+
+        Parametrised over the complement of the validated three rather than skipping them,
+        so the suite's skip count stays at the single live `e2e` test (AC-15).
+        """
+        prop = PropertyDefinition(name="Whatever", type=property_type, options=None)
+
+        assert prop.to_api_format() == {property_type.value: {}}

@@ -21,9 +21,11 @@ a developer's shell cannot leak into a captured request (spec §5).
 
 from __future__ import annotations
 
+import ast
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -267,7 +269,9 @@ class TestUpdateSchemaAtTheWire:
         request = only(captured)
         assert request.body != {}, "the payload was discarded — this is ISS-048"
         assert request.body is not None
-        assert "properties" in request.body
+        # An exact key set, not `"properties" in request.body`: membership about a
+        # serialised schema payload is the assertion shape that let both issues ship.
+        assert set(request.body) == {"properties"}
 
 
 # ---------------------------------------------------------------------------
@@ -506,3 +510,277 @@ class TestDatabaseUpdateResolvesItsDataSource:
 
         request = only(captured)
         assert (request.method, request.path) == ("PATCH", f"/v1/databases/{DB_ID}")
+
+
+# ---------------------------------------------------------------------------
+# T-14 / AC-7 — the keystone: the composed request body at the transport boundary
+# ---------------------------------------------------------------------------
+
+
+class TestTheKeystoneRequestBody:
+    """The one criterion that both bound issues have to pass through.
+
+    It is revert-sensitive against each independently:
+
+    - restore the old endpoint (`api.databases.update`) and the captured request becomes
+      `PATCH /v1/databases/{id}` with body `{}`;
+    - restore the old serializer (the `SELECT/MULTI_SELECT/STATUS` allowlist) and the body
+      carries `{"relation": {}}`.
+
+    Neither mutation can be hidden by a mock, because there is no mock below the library
+    here — only a fake socket. The body asserted is the WHOLE body, by equality: a substring
+    or membership assertion would pass on both reversions and prove nothing.
+    """
+
+    def test_update_schema_request_body_at_the_wire(self):
+        relation = PropertyDefinition(
+            name="Derived From",
+            type=PropertyType.RELATION,
+            options={"data_source_id": "ds-1", "type": "single_property"},
+        )
+
+        with wire_sync() as (client, captured):
+            client.data_sources.update_schema(DS_ID, properties={"Derived From": relation})
+
+        request = only(captured)
+        assert request.method == "PATCH"
+        assert request.path == f"/v1/data_sources/{DS_ID}"
+        assert request.headers["Notion-Version"] == EXPECTED_NOTION_VERSION
+        assert request.body == {
+            "properties": {
+                "Derived From": {
+                    "relation": {"data_source_id": "ds-1", "type": "single_property", "single_property": {}}
+                }
+            }
+        }
+
+    async def test_update_schema_request_body_at_the_wire_async(self):
+        relation = PropertyDefinition(
+            name="Derived From",
+            type=PropertyType.RELATION,
+            options={"data_source_id": "ds-1", "type": "single_property"},
+        )
+
+        with wire_async() as (client, captured):
+            await client.data_sources.update_schema(DS_ID, properties={"Derived From": relation})
+
+        request = only(captured)
+        assert request.method == "PATCH"
+        assert request.path == f"/v1/data_sources/{DS_ID}"
+        assert request.headers["Notion-Version"] == EXPECTED_NOTION_VERSION
+        assert request.body == {
+            "properties": {
+                "Derived From": {
+                    "relation": {"data_source_id": "ds-1", "type": "single_property", "single_property": {}}
+                }
+            }
+        }
+
+    def test_the_keystone_harness_is_not_vacuous(self):
+        """Anti-vacuity: the harness captures a request at all, and would see a wrong one.
+
+        A wire test that silently captures nothing, or that examines a request the library
+        would never make, is the failure mode the hostile seat is briefed to look for. This
+        asserts the harness itself: one request, composed by the real SDK, carrying the real
+        auth header the wrapper passed, with a non-empty body.
+        """
+        relation = PropertyDefinition(name="Derived From", type=PropertyType.RELATION, options={"data_source_id": "ds-1"})
+
+        with wire_sync() as (client, captured):
+            assert captured == [], "nothing should have been sent before the call"
+            client.data_sources.update_schema(DS_ID, properties={"Derived From": relation})
+
+        request = only(captured)
+        assert request.headers["Authorization"] == "Bearer wire-test-token"
+        assert request.body not in ({}, None)
+        assert json.dumps(request.body)  # it really is JSON that went onto the wire
+
+
+# ---------------------------------------------------------------------------
+# T-15 / AC-8 — every schema write targets a data-source path, all ten call sites
+# ---------------------------------------------------------------------------
+
+
+def _drive_sync(client: NotionOps, call_site: str) -> None:
+    schema = {"Priority": PropertyDefinition(name="Priority", type=PropertyType.SELECT, options={"options": [{"name": "High"}]})}
+    if call_site == "data_sources.get":
+        client.data_sources.get(DS_ID)
+    elif call_site == "data_sources.update_schema":
+        client.data_sources.update_schema(DS_ID, properties=schema)
+    elif call_site == "data_sources.delete_property":
+        client.data_sources.delete_property(DS_ID, "ObsoleteColumn")
+    elif call_site == "databases.create":
+        client.databases.create(parent_id="page-parent-001", title="Projects", schema=schema)
+    elif call_site == "databases.update":
+        client.databases.update(DB_ID, properties=schema)
+    else:  # pragma: no cover - guards a typo in the parametrisation
+        raise AssertionError(f"unknown call site {call_site}")
+
+
+async def _drive_async(client: AsyncNotionOps, call_site: str) -> None:
+    schema = {"Priority": PropertyDefinition(name="Priority", type=PropertyType.SELECT, options={"options": [{"name": "High"}]})}
+    if call_site == "data_sources.get":
+        await client.data_sources.get(DS_ID)
+    elif call_site == "data_sources.update_schema":
+        await client.data_sources.update_schema(DS_ID, properties=schema)
+    elif call_site == "data_sources.delete_property":
+        await client.data_sources.delete_property(DS_ID, "ObsoleteColumn")
+    elif call_site == "databases.create":
+        await client.databases.create(parent_id="page-parent-001", title="Projects", schema=schema)
+    elif call_site == "databases.update":
+        await client.databases.update(DB_ID, properties=schema)
+    else:  # pragma: no cover
+        raise AssertionError(f"unknown call site {call_site}")
+
+
+#: The schema `_drive_sync`/`_drive_async` send, as it must appear in the composed body.
+_DRIVEN_SCHEMA = {"Priority": {"select": {"options": [{"name": "High"}]}}}
+
+#: call site -> (method, path of the request that must carry the schema, dotted body key
+#: under which the schema travels, the exact payload under that key). `get` carries no
+#: schema; its entry pins the read path alone.
+TEN_CALL_SITES: dict[str, tuple[str, str, str | None, dict[str, Any] | None]] = {
+    "data_sources.get": ("GET", f"/v1/data_sources/{DS_ID}", None, None),
+    "data_sources.update_schema": ("PATCH", f"/v1/data_sources/{DS_ID}", "properties", _DRIVEN_SCHEMA),
+    "data_sources.delete_property": ("PATCH", f"/v1/data_sources/{DS_ID}", "properties", {"ObsoleteColumn": None}),
+    "databases.create": ("POST", "/v1/databases", "initial_data_source.properties", _DRIVEN_SCHEMA),
+    "databases.update": ("PATCH", f"/v1/data_sources/{DS_ID}", "properties", _DRIVEN_SCHEMA),
+}
+
+
+def _dig(body: Any, dotted: str) -> Any:
+    """Navigate to a dotted body key, failing with the whole body when it is not there."""
+    for key in dotted.split("."):
+        if not isinstance(body, dict) or key not in body:
+            raise AssertionError(f"{dotted!r} is absent from the composed body: {body!r}")
+        body = body[key]
+    return body
+
+
+class TestEverySchemaWriteTargetsADataSourcePath:
+    """AC-8 over all ten call sites: the five operations, each sync and async."""
+
+    @pytest.mark.parametrize("call_site", sorted(TEN_CALL_SITES))
+    def test_sync_call_site_targets_its_endpoint(self, call_site):
+        with wire_sync(_responder_for(_database_body())) as (client, captured):
+            _drive_sync(client, call_site)
+
+        self._assert(captured, *TEN_CALL_SITES[call_site])
+
+    @pytest.mark.parametrize("call_site", sorted(TEN_CALL_SITES))
+    async def test_async_call_site_targets_its_endpoint(self, call_site):
+        with wire_async(_responder_for(_database_body())) as (client, captured):
+            await _drive_async(client, call_site)
+
+        self._assert(captured, *TEN_CALL_SITES[call_site])
+
+    def _assert(self, captured: list[Captured], method: str, path: str, schema_key: str | None, schema: dict[str, Any] | None) -> None:
+        assert captured, "the library sent nothing at all"
+        carrier = captured[-1]
+        assert (carrier.method, carrier.path) == (method, path)
+        if schema_key is None:
+            return
+        # "A captured body of {} fails this AC, as does any request to /v1/databases/{id}
+        # carrying a schema." The payload is compared by EQUALITY, so a body that merely
+        # has the key cannot satisfy it.
+        assert carrier.body not in ({}, None), "the schema payload was discarded — this is ISS-048"
+        assert _dig(carrier.body, schema_key) == schema
+        for request in captured:
+            if request.path.startswith("/v1/databases/") and request.body:
+                assert "properties" not in request.body, f"a schema reached a database path: {request!r}"
+
+
+# ---------------------------------------------------------------------------
+# T-16 / AC-8 — the AST probe over every `.to_api_format()` call site
+# ---------------------------------------------------------------------------
+
+
+#: Every `.to_api_format()` call in the package, as `(module path, qualified function)`.
+#: Pinned as the FULL set of 17 rather than filtered on the receiver's variable name: an AST
+#: walk cannot infer receiver type, and all six schema sites happen to use the name
+#: `prop_def`, so a name filter would let a seventh site with another variable through
+#: (CONTEXT Q3's trap). Adding an 18th call site anywhere turns this red, which is the point:
+#: a new site is a new place a payload can be built and sent to the wrong endpoint.
+PINNED_TO_API_FORMAT_SITES = frozenset(
+    {
+        ("notion_ops/models/block.py", "Block.to_api_format"),
+        ("notion_ops/models/page.py", "PageCreate.to_api_format"),
+        ("notion_ops/models/page.py", "PageUpdate.to_api_format"),
+        ("notion_ops/operations/blocks.py", "BlockOperations.append"),
+        ("notion_ops/operations/blocks.py", "AsyncBlockOperations.append"),
+        ("notion_ops/operations/data_sources.py", "DataSourceOperations.update_schema"),
+        ("notion_ops/operations/data_sources.py", "AsyncDataSourceOperations.update_schema"),
+        ("notion_ops/operations/databases.py", "DatabaseOperations.create"),
+        ("notion_ops/operations/databases.py", "DatabaseOperations.update"),
+        ("notion_ops/operations/databases.py", "AsyncDatabaseOperations.create"),
+        ("notion_ops/operations/databases.py", "AsyncDatabaseOperations.update"),
+        ("notion_ops/operations/pages.py", "PageOperations.create"),
+        ("notion_ops/operations/pages.py", "PageOperations.update"),
+        ("notion_ops/operations/pages.py", "AsyncPageOperations.create"),
+        ("notion_ops/operations/pages.py", "AsyncPageOperations.update"),
+        ("notion_ops/utils/markdown.py", "markdown_to_blocks"),
+    }
+)
+
+#: 17 calls across 16 distinct (file, function) pairs — `PageCreate.to_api_format` makes two.
+EXPECTED_TO_API_FORMAT_CALLS = 17
+
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _to_api_format_sites(source: str, module: str) -> list[tuple[str, str]]:
+    """Every `.to_api_format()` call in *source*, as `(module, qualified function)`."""
+    found: list[tuple[str, str]] = []
+    scope: list[str] = []
+
+    class Walker(ast.NodeVisitor):
+        def _scoped(self, node: Any) -> None:
+            scope.append(node.name)
+            self.generic_visit(node)
+            scope.pop()
+
+        visit_FunctionDef = _scoped
+        visit_AsyncFunctionDef = _scoped
+        visit_ClassDef = _scoped
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "to_api_format":
+                found.append((module, ".".join(scope)))
+            self.generic_visit(node)
+
+    Walker().visit(ast.parse(source))
+    return found
+
+
+def _walk_package() -> list[tuple[str, str]]:
+    sources = sorted((_PACKAGE_ROOT / "notion_ops").rglob("*.py"))
+    assert sources, "no library sources found — the probe would be vacuous"
+    sites: list[tuple[str, str]] = []
+    for path in sources:
+        sites.extend(_to_api_format_sites(path.read_text(), str(path.relative_to(_PACKAGE_ROOT))))
+    return sites
+
+
+class TestToApiFormatCallSitesArePinned:
+    def test_to_api_format_call_sites_are_the_pinned_seventeen(self):
+        sites = _walk_package()
+
+        assert len(sites) == EXPECTED_TO_API_FORMAT_CALLS, f"the package's `.to_api_format()` call count moved: {sorted(sites)}"
+        assert set(sites) == PINNED_TO_API_FORMAT_SITES, (
+            "a `.to_api_format()` call site appeared or moved. Every one of them builds a "
+            "payload that then has to reach the right endpoint — add it here and prove where "
+            f"it goes: {sorted(set(sites) ^ PINNED_TO_API_FORMAT_SITES)}"
+        )
+
+    def test_the_probe_finds_a_planted_eighteenth(self):
+        """Anti-vacuity: a walk that found nothing would pass the assertions above by luck."""
+        planted = "class Smuggler:\n    def write(self, prop_def):\n        return prop_def.to_api_format()\n"
+
+        sites = _to_api_format_sites(planted, "notion_ops/smuggler.py")
+
+        assert sites == [("notion_ops/smuggler.py", "Smuggler.write")]
+        assert set(sites) - PINNED_TO_API_FORMAT_SITES == {("notion_ops/smuggler.py", "Smuggler.write")}
+
+    def test_the_probe_sees_a_module_level_call(self):
+        """A call outside any function has an empty qualified name and is still reported."""
+        assert _to_api_format_sites("prop_def.to_api_format()\n", "notion_ops/loose.py") == [("notion_ops/loose.py", "")]

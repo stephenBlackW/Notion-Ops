@@ -246,7 +246,54 @@ class TestDataSourceUpdateSchema:
         assert isinstance(ds, DataSource)
         ops.get_mock("data_sources.update").assert_called_once()
         call_kwargs = ops.get_mock("data_sources.update").call_args.kwargs
-        assert "Priority" in call_kwargs["properties"]
+        # AC-6: this was `assert "Priority" in call_kwargs["properties"]` — the assertion
+        # that let ISS-045 and ISS-048 ship. Membership cannot tell a correct `select`
+        # payload from `{"select": {}}`, and no mock-level assertion can see that the kwarg
+        # it is reading was about to be discarded when the body was composed. The exact
+        # payload is asserted here, and the wire-level twin lives in tests/test_iss_048.py.
+        assert call_kwargs["properties"] == {
+            "Priority": {
+                "select": {
+                    "options": [
+                        {"name": "High", "color": "red"},
+                        {"name": "Low", "color": "green"},
+                    ]
+                }
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_update_schema_with_a_relation(self, ops, mock_database_response):
+        """AC-6's sibling case: a RELATION through the same entry point.
+
+        At f8b129c this reached the SDK as `{"Derived From": {"relation": {}}}` — the type
+        was declarable but not constructible (ISS-045).
+        """
+        updated = mock_database_response(database_id="ds-schema-002")
+        ops.setup_mock("data_sources.update", return_value=updated)
+
+        prop_def = PropertyDefinition(
+            name="Derived From",
+            type=PropertyType.RELATION,
+            options={"data_source_id": "ds-target-001", "type": "single_property"},
+        )
+
+        await maybe_await(
+            ops.data_sources.update_schema(
+                "ds-schema-002", properties={"Derived From": prop_def}
+            )
+        )
+
+        call_kwargs = ops.get_mock("data_sources.update").call_args.kwargs
+        assert call_kwargs["properties"] == {
+            "Derived From": {
+                "relation": {
+                    "data_source_id": "ds-target-001",
+                    "type": "single_property",
+                    "single_property": {},
+                }
+            }
+        }
 
     @pytest.mark.asyncio
     async def test_update_schema_not_found(self, ops, make_api_error):
