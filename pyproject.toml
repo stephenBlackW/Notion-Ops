@@ -34,10 +34,19 @@ classifiers = [
 ]
 dependencies = [
     # Floor is the data-sources-aware line: notion-ops defaults Notion-Version
-    # 2025-09-03 (databases->data_sources model) and uses the SDK's
-    # `data_sources` namespace. The former >=2.3.0 floor predated that support.
+    # 2025-09-03 (databases->data_sources model) and writes every schema through
+    # the SDK's `data_sources` namespace.
+    #
+    # 2.6.0 is a single clean cut, determined by reading every candidate wheel
+    # (nops-patch-C D-C9): `client.data_sources` appears, `properties` moves OFF
+    # DatabasesEndpoint.update/create and ONTO DataSourcesEndpoint.update/create,
+    # and the default Notion-Version moves to 2025-09-03, all in that one release.
+    # Below it there is no `api.data_sources` to call, so the library cannot write
+    # a schema at all. The former >=2.4.0 floor was contradicted by the spoke's own
+    # suite, which has asserted `hasattr(client.api, "data_sources")` -- false on
+    # 2.4.0 and 2.5.0 -- since that assertion was written.
     # The runtime contract is enforced by tests/test_api_currency.py.
-    "notion-client>=2.4.0",
+    "notion-client>=2.6.0",
     "pydantic>=2.0",
     "httpx>=0.25.0",
 ]

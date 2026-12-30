@@ -12,6 +12,10 @@ rather than a mock, which would make the namespace assertion vacuous.
 """
 
 import inspect
+import json
+
+import httpx
+from notion_client import Client
 
 import notion_ops
 from notion_ops.client import AsyncNotionOps, NotionOps
@@ -37,10 +41,46 @@ def test_constructor_default_is_data_sources_version():
 
 
 def test_underlying_sdk_exposes_data_sources_namespace():
-    # Enforces the notion-client>=2.4.0 floor at runtime: the data_sources
-    # endpoint family must exist on the wrapped SDK client.
+    # Enforces the notion-client>=2.6.0 floor at runtime: the data_sources endpoint
+    # family must exist on the wrapped SDK client.
+    #
+    # The comment this replaces claimed to enforce ">=2.4.0". It could not: the
+    # `data_sources` namespace does not exist on 2.4.0 or 2.5.0 (nops-patch-C D-C9
+    # read every candidate wheel), so this assertion has contradicted the declared
+    # floor since it was written. The declaration moved to match the test, not the
+    # other way round.
     client = NotionOps(auth="test-secret-key")
     assert hasattr(client.api, "data_sources")
+
+
+def test_sdk_floor_carries_the_data_source_properties_allowlist():
+    """AC-13 / D-C9 — the floor exists so a SCHEMA WRITE has somewhere to go.
+
+    The namespace existing is not enough: `properties` has to be in the body allowlist
+    of `DataSourcesEndpoint.update`, because the SDK composes its body with
+    `pick(kwargs, ...)` and drops silently whatever is not named there. That is ISS-048
+    in one sentence, and it is why this asserts the allowlist BEHAVIOURALLY — by
+    composing a real request over a fake transport and reading the body back — rather
+    than grepping the SDK's source for the literal. An environment that resolves below
+    the floor fails here, loudly, instead of writing empty bodies in production.
+    """
+    captured: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"object": "data_source", "id": "ds-1", "title": []})
+
+    sdk = Client(
+        auth="test-secret-key",
+        notion_version=EXPECTED_NOTION_VERSION,
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    sdk.data_sources.update(data_source_id="ds-1", properties={"Priority": {"select": {}}})
+
+    assert len(captured) == 1
+    assert captured[0].method == "PATCH"
+    assert captured[0].url.path == "/v1/data_sources/ds-1"
+    assert json.loads(captured[0].content) == {"properties": {"Priority": {"select": {}}}}
 
 
 # ---------------------------------------------------------------------------
